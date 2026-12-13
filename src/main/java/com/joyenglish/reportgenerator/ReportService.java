@@ -20,12 +20,11 @@ public class ReportService {
     @Autowired
     private TemplateEngine templateEngine;
 
-    public byte[] generateReportPdf(String targetMonth, List<ProjectReportRequest> projects,
+    public byte[] generateReportPdf(String targetYear, String targetMonth, List<ProjectReportRequest> projects,
                                     MultipartFile excelMain, MultipartFile excelEnrollment,
                                     MultipartFile excelHistory) throws Exception {
 
         Map<String, Object> dataModel = new HashMap<>();
-        dataModel.put("reportTitle", "龍安/榮富/新昌隆 校務部工作月報告 115 年 " + targetMonth);
         dataModel.put("branchName", "新昌隆");
 
         // 0. 過濾專案報告：剔除未填寫、空字串或僅填寫「無」的項目
@@ -54,8 +53,14 @@ public class ReportService {
         Map<String, String> studentStats = new HashMap<>();
 
         // 1. 解析【綜合統計明細檔】(學生人數報告 + 流失原因明細)
+        int year;
         try (InputStream is = excelMain.getInputStream()) {
             Workbook wb = WorkbookFactory.create(is);
+
+            // 決定報告年度：使用者輸入的年度 vs. 統計明細檔內的年度，不一致就報錯
+            year = resolveReportYear(targetYear, targetMonth, excelMain.getOriginalFilename(), wb);
+            dataModel.put("reportYear", year);
+            dataModel.put("reportTitle", "龍安/榮富/新昌隆 校務部工作月報告 " + year + " 年 " + targetMonth);
 
             // 流失名冊 (自動過濾標題列與空白列)
             String churnSheetName = targetMonth + "學生流失原因";
@@ -86,12 +91,13 @@ public class ReportService {
 
         dataModel.put("studentStats", studentStats);
 
-        // 3. 解析【歷年統計】(整合 109~113年 與 111~115年，完整涵蓋 110~115 年)
+        // 3. 解析【歷年統計】(報告年度往前共 5 年，例如 115 → 111~115)
         try (InputStream is = excelHistory.getInputStream()) {
             Workbook wb = WorkbookFactory.create(is);
-            Map<String, Object> historyData = readHistoricalStatsComplete(wb);
+            Map<String, Object> historyData = readHistoricalStatsComplete(wb, year);
             dataModel.put("historicalStats", historyData.get("list"));
             dataModel.put("historicalAvg", historyData.get("avg"));
+            dataModel.put("historyYears", historyData.get("years"));
         }
 
         // 4. Thymeleaf 渲染 HTML
@@ -117,6 +123,60 @@ public class ReportService {
     }
 
     // =========================================================================
+    // 0. 決定報告年度（民國年）
+    //    來源：使用者輸入的 targetYear、統計明細檔檔名（例「115年學生人數統計明細.xls」）、
+    //          月報工作表內的日期標題（例「115年10月1日~10月31日」）
+    //    - 有輸入年度：檔案內找得到年份但不一致 → 報錯，避免傳錯年度的檔案
+    //    - 沒輸入年度：直接採用檔案內的年份；都找不到 → 報錯請使用者輸入
+    // =========================================================================
+    private static final java.util.regex.Pattern ROC_YEAR =
+            java.util.regex.Pattern.compile("(1\\d{2})\\s*年");
+
+    private int resolveReportYear(String targetYear, String targetMonth, String fileName, Workbook wb) {
+        Integer input = null;
+        if (targetYear != null && !targetYear.trim().isEmpty() && !"null".equals(targetYear.trim())) {
+            String digits = targetYear.replaceAll("[^0-9]", "");
+            if (digits.isEmpty()) throw new RuntimeException("年度格式錯誤：「" + targetYear + "」，請輸入民國年，例如 115");
+            input = Integer.parseInt(digits);
+            if (input > 1911) input -= 1911;   // 輸入西元年也接受
+        }
+
+        Integer fromFileName = findRocYear(fileName);
+        Integer fromSheet = null;
+        Sheet monthSheet = wb.getSheet(targetMonth + "學生流動月報");
+        if (monthSheet != null) {
+            for (int r = 0; r <= Math.min(10, monthSheet.getLastRowNum()) && fromSheet == null; r++) {
+                Row row = monthSheet.getRow(r);
+                if (row == null) continue;
+                for (int c = 0; c < row.getLastCellNum() && fromSheet == null; c++) {
+                    fromSheet = findRocYear(ExcelHelper.getCellValue(row.getCell(c)));
+                }
+            }
+        }
+
+        if (input != null) {
+            if (fromFileName != null && !fromFileName.equals(input)) {
+                throw new RuntimeException("年度不一致：您選擇的是 " + input + " 年，但上傳的統計明細檔是「" + fileName + "」（"
+                        + fromFileName + " 年）。請確認檔案或年度。");
+            }
+            if (fromSheet != null && !fromSheet.equals(input)) {
+                throw new RuntimeException("年度不一致：您選擇的是 " + input + " 年，但統計明細檔「" + targetMonth
+                        + "學生流動月報」內的日期是 " + fromSheet + " 年。請確認檔案或年度。");
+            }
+            return input;
+        }
+        if (fromSheet != null) return fromSheet;
+        if (fromFileName != null) return fromFileName;
+        throw new RuntimeException("無法判斷報告年度：請在畫面上輸入年度（例如 115）。");
+    }
+
+    private Integer findRocYear(String text) {
+        if (text == null) return null;
+        java.util.regex.Matcher m = ROC_YEAR.matcher(text);
+        return m.find() ? Integer.valueOf(m.group(1)) : null;
+    }
+
+    // =========================================================================
     // 1. 動態讀取學生人數報告
     // =========================================================================
     private Map<String, String> readStudentStatsDynamically(Workbook wb, String targetMonth, int actualChurnCount) {
@@ -139,6 +199,20 @@ public class ReportService {
         Sheet monthSheet = wb.getSheet(targetMonth + "學生流動月報");
         double lastMonthTotal = 0;
         if (monthSheet != null) {
+            // 依表頭找「上月人數」「本月人數」欄位（有些月份少了「本月招生」等欄，位置會往前移）
+            int lastMonthCol = 5, thisMonthCol = 11;
+            for (int r = 0; r <= Math.min(10, monthSheet.getLastRowNum()); r++) {
+                Row row = monthSheet.getRow(r);
+                if (row == null) continue;
+                boolean found = false;
+                for (int c = 0; c < row.getLastCellNum(); c++) {
+                    String h = normalizeHeader(ExcelHelper.getCellValue(row.getCell(c)));
+                    if (h.equals("上月人數")) { lastMonthCol = c; found = true; }
+                    else if (h.equals("本月人數")) { thisMonthCol = c; found = true; }
+                }
+                if (found) break;
+            }
+
             for (int r = 0; r <= monthSheet.getLastRowNum(); r++) {
                 Row row = monthSheet.getRow(r);
                 if (row == null) continue;
@@ -148,9 +222,9 @@ public class ReportService {
 
                 if (c4.contains("合") && c4.contains("計")) {
                     try {
-                        lastMonthTotal = Double.parseDouble(ExcelHelper.getCellValue(row.getCell(5)));
+                        lastMonthTotal = Double.parseDouble(ExcelHelper.getCellValue(row.getCell(lastMonthCol)));
                     } catch (Exception ignored) {}
-                    stats.put("totalStudents", ExcelHelper.getCellValue(row.getCell(11)));
+                    stats.put("totalStudents", ExcelHelper.getCellValue(row.getCell(thisMonthCol)));
                 }
 
                 if (c0.contains("班級數")) {
@@ -196,12 +270,38 @@ public class ReportService {
 
             if (headerRowIdx != -1) {
                 int tjSum = 0, mjSum = 0, ereSum = 0, bmSum = 0;
+                // 標籤欄位範圍：TJ/MJ/菁英/BM 中最左邊那欄之前的欄位（班別、老師等文字欄）
+                int firstDataCol = tjCol;
+                for (int c : new int[]{mjCol, ereCol, bmCol}) {
+                    if (c >= 0 && c < firstDataCol) firstDataCol = c;
+                }
+                Set<String> seenClasses = new HashSet<>();
+
                 for (int r = headerRowIdx + 1; r <= detailSheet.getLastRowNum(); r++) {
                     Row row = detailSheet.getRow(r);
                     if (row == null) continue;
 
+                    // 再次出現 TJ 表頭 = 下方還有第二張表（例如上月/本月並列），到此為止
+                    if ("TJ".equalsIgnoreCase(ExcelHelper.getCellValue(row.getCell(tjCol)))) break;
+
+                    // 把標籤欄位的文字串起來判斷是否為合計/總計/小計列
+                    StringBuilder label = new StringBuilder();
+                    for (int c = 0; c < firstDataCol; c++) {
+                        label.append(ExcelHelper.getCellValue(row.getCell(c)));
+                    }
+                    String labelText = normalizeHeader(label.toString());
+                    if (labelText.contains("合計") || labelText.contains("總計") || labelText.contains("總和")) break;
+                    if (labelText.contains("計")) continue;   // 小計等
+
                     String className = ExcelHelper.getCellValue(row.getCell(2));
                     if (className.isEmpty() || className.contains("班別") || className.contains("合")) continue;
+
+                    // 班別代號一定含英文字母（Y5L、RY12N、A1D…）。
+                    // 明細表下方有一列沒標「合計」的加總列，班別欄是公式算出的 0，必須排除，否則人數會變兩倍
+                    if (!className.matches(".*[A-Za-z].*")) continue;
+
+                    // 同一個班別只算一次，避免名冊重複列造成加倍
+                    if (!seenClasses.add(normalizeHeader(className))) continue;
 
                     tjSum += parseCellInt(row, tjCol);
                     mjSum += parseCellInt(row, mjCol);
@@ -352,6 +452,8 @@ public class ReportService {
             String six = toIntString(row, sixCol);
 
             result.put("juniorSeniorHigh", high);
+            result.put("primaryTotal", primary);
+            result.put("gradeSix", six);
             result.put("gradePrimary", six);
             break;
         }
@@ -392,57 +494,159 @@ public class ReportService {
     }
 
     // =========================================================================
-    // 3. 讀取歷年月底人數（整合 110~115 年共 6 年）
+    // 3. 讀取歷年月底人數（動態：自動找所有「XXX~YYY年」工作表，取報告年度往前 HISTORY_YEARS 年）
+    //    - 年份從「年月」那一列讀出，不依賴固定欄位編號
+    //    - 「總人數 / 班級數 / 班平均人數」依上方群組標題定位欄位
+    //    - 名稱年份較新的工作表優先（同一年份出現在多張表時以新表為準）
+    //    - 結束年份 = 報告年度（例如 115 → 111~115），與 Excel 已填到哪一年無關
     // =========================================================================
-    private Map<String, Object> readHistoricalStatsComplete(Workbook wb) {
-        Map<String, Object> result = new HashMap<>();
-        List<Map<String, String>> list = new ArrayList<>();
-        Map<String, String> avgRow = new HashMap<>();
+    private static final int HISTORY_YEARS = 5;
+    private static final java.util.regex.Pattern RANGE_SHEET =
+            java.util.regex.Pattern.compile("(\\d+)\\s*[~～\\-－]\\s*(\\d+)");
 
-        Sheet sheet111 = wb.getSheet("111~115年");
-        if (sheet111 == null) sheet111 = wb.getSheetAt(0);
-        Sheet sheet109 = wb.getSheet("109~113年");
+    private Map<String, Object> readHistoricalStatsComplete(Workbook wb, int endYear) {
+        // year -> (month 1~12，0 代表「平均」列) -> {總人數, 班級數, 班平均}
+        Map<Integer, Map<Integer, String[]>> byYear = new HashMap<>();
 
-        for (int m = 1; m <= 12; m++) {
-            int rowIdx = m + 2;
-            Row r111 = sheet111.getRow(rowIdx);
-            Row r109 = (sheet109 != null) ? sheet109.getRow(rowIdx) : null;
+        // 依工作表名稱的結束年份排序：沒有年份的先處理，新的後處理（後者覆蓋前者）
+        List<Sheet> sheets = new ArrayList<>();
+        for (int i = 0; i < wb.getNumberOfSheets(); i++) sheets.add(wb.getSheetAt(i));
+        sheets.sort(Comparator.comparingInt(this::sheetEndYear));
+        for (Sheet s : sheets) parseTrendSheet(s, byYear);
 
-            Map<String, String> data = new HashMap<>();
-            data.put("month", m + "月");
-            data.put("y110", r109 != null ? formatHistory(r109, 32, 27, 22) : "");
-            data.put("y111", formatHistory(r111, 31, 26, 21));
-            data.put("y112", formatHistory(r111, 32, 27, 22));
-            data.put("y113", formatHistory(r111, 33, 28, 23));
-            data.put("y114", formatHistory(r111, 34, 29, 24));
-            data.put("y115", formatHistory(r111, 35, 30, 25));
+        // 歷年統計檔必須有報告年度的欄位，否則代表傳錯檔案（或還沒新增該年度工作表）
+        if (!byYear.containsKey(endYear)) {
+            List<Integer> found = new ArrayList<>(byYear.keySet());
+            Collections.sort(found);
+            String range = found.isEmpty() ? "無" : found.get(0) + "~" + found.get(found.size() - 1);
+            throw new RuntimeException("歷年統計檔中找不到 " + endYear + " 年的欄位（檔案內的年份範圍：" + range
+                    + "）。請確認上傳的是正確的「學生人數趨勢分析」檔。");
+        }
+        int latestYear = endYear;
 
-            list.add(data);
+        List<String> years = new ArrayList<>();
+        List<Map<String, Object>> list = new ArrayList<>();
+        Map<String, Object> avgRow = new HashMap<>();
+
+        if (latestYear > 0) {
+            List<Integer> yearNums = new ArrayList<>();
+            for (int y = latestYear - HISTORY_YEARS + 1; y <= latestYear; y++) {
+                yearNums.add(y);
+                years.add(String.valueOf(y));
+            }
+            for (int m = 1; m <= 12; m++) {
+                list.add(buildHistoryRow(m + "月", m, yearNums, byYear));
+            }
+            avgRow = buildHistoryRow("平均", 0, yearNums, byYear);
         }
 
-        Row avgRow111 = sheet111.getRow(16);
-        Row avgRow109 = (sheet109 != null) ? sheet109.getRow(16) : null;
-
-        avgRow.put("month", "平均");
-        avgRow.put("y110", avgRow109 != null ? formatHistory(avgRow109, 32, 27, 22) : "");
-        avgRow.put("y111", formatHistory(avgRow111, 31, 26, 21));
-        avgRow.put("y112", formatHistory(avgRow111, 32, 27, 22));
-        avgRow.put("y113", formatHistory(avgRow111, 33, 28, 23));
-        avgRow.put("y114", formatHistory(avgRow111, 34, 29, 24));
-        avgRow.put("y115", formatHistory(avgRow111, 35, 30, 25));
-
+        Map<String, Object> result = new HashMap<>();
+        result.put("years", years);   // 表頭年份，例如 [111,112,113,114,115]
         result.put("list", list);
         result.put("avg", avgRow);
         return result;
     }
 
-    // 核心修復：嚴謹處理缺漏欄位，不再產生 352()/ 這種破圖格式
-    private String formatHistory(Row row, int totalIdx, int classIdx, int avgIdx) {
-        if (row == null) return "";
+    // 每一列同時提供 cells（依年份順序的 List，給 th:each 用）以及 y111、y112... 鍵值
+    private Map<String, Object> buildHistoryRow(String label, int monthKey, List<Integer> years,
+                                                Map<Integer, Map<Integer, String[]>> byYear) {
+        Map<String, Object> row = new HashMap<>();
+        List<String> cells = new ArrayList<>();
+        row.put("month", label);
+        for (int y : years) {
+            String[] v = byYear.getOrDefault(y, Collections.emptyMap()).get(monthKey);
+            String text = (v == null) ? "" : formatHistory(v[0], v[1], v[2]);
+            cells.add(text);
+            row.put("y" + y, text);
+        }
+        row.put("cells", cells);
+        return row;
+    }
 
-        String totalStr = ExcelHelper.getCellValue(row.getCell(totalIdx));
-        String classStr = ExcelHelper.getCellValue(row.getCell(classIdx));
-        String avgStr = ExcelHelper.getCellValue(row.getCell(avgIdx));
+    // 解析單一趨勢分析工作表，結果寫入 byYear（已存在的年份會被覆蓋）
+    private void parseTrendSheet(Sheet sheet, Map<Integer, Map<Integer, String[]>> byYear) {
+        if (sheet == null) return;
+
+        // A. 找「年月」那一列（年份列）
+        int yearRowIdx = -1;
+        for (int r = 0; r <= Math.min(10, sheet.getLastRowNum()); r++) {
+            Row row = sheet.getRow(r);
+            if (row != null && normalizeHeader(ExcelHelper.getCellValue(row.getCell(0))).equals("年月")) {
+                yearRowIdx = r;
+                break;
+            }
+        }
+        if (yearRowIdx < 1) return;
+
+        Row yearRow = sheet.getRow(yearRowIdx);
+        Row groupRow = sheet.getRow(yearRowIdx - 1);   // 「總人數」「班級數」等群組標題（合併儲存格，值在第一欄）
+        if (groupRow == null) return;
+
+        // B. 依群組標題 + 年份定位欄位
+        Map<Integer, Integer> totalCol = new HashMap<>(), classCol = new HashMap<>(), avgCol = new HashMap<>();
+        String group = "";
+        for (int c = 1; c < yearRow.getLastCellNum(); c++) {
+            String g = normalizeHeader(ExcelHelper.getCellValue(groupRow.getCell(c)));
+            if (!g.isEmpty()) group = g;
+
+            int year = parseYear(ExcelHelper.getCellValue(yearRow.getCell(c)));
+            if (year <= 0) continue;
+
+            if (group.contains("總人數") || group.contains("月底人數")) totalCol.put(year, c);
+            else if (group.contains("班級數")) classCol.put(year, c);
+            else if (group.contains("班平均") || group.contains("班平數")) avgCol.put(year, c);
+        }
+        if (totalCol.isEmpty()) return;
+
+        // C. 逐列讀取 1~12 月與「平均」列
+        for (int r = yearRowIdx + 1; r <= sheet.getLastRowNum(); r++) {
+            Row row = sheet.getRow(r);
+            if (row == null) continue;
+            String first = normalizeHeader(ExcelHelper.getCellValue(row.getCell(0)));
+
+            int monthKey;
+            if (first.equals("平均")) {
+                monthKey = 0;
+            } else {
+                int m = parseYear(first.replace("月", ""));
+                if (m < 1 || m > 12) continue;
+                monthKey = m;
+            }
+
+            for (Map.Entry<Integer, Integer> e : totalCol.entrySet()) {
+                int y = e.getKey();
+                String[] v = {
+                    ExcelHelper.getCellValue(row.getCell(e.getValue())),
+                    classCol.containsKey(y) ? ExcelHelper.getCellValue(row.getCell(classCol.get(y))) : "",
+                    avgCol.containsKey(y) ? ExcelHelper.getCellValue(row.getCell(avgCol.get(y))) : ""
+                };
+                byYear.computeIfAbsent(y, k -> new HashMap<>()).put(monthKey, v);
+            }
+            if (monthKey == 0) break;   // 平均列之後是其他區塊，不再讀
+        }
+    }
+
+    // 從工作表名稱取結束年份，例如「111~115年」→ 115；沒有年份回傳 -1
+    private int sheetEndYear(Sheet sheet) {
+        java.util.regex.Matcher m = RANGE_SHEET.matcher(sheet.getSheetName());
+        return m.find() ? Integer.parseInt(m.group(2)) : -1;
+    }
+
+    private int parseYear(String s) {
+        try {
+            if (s == null || s.trim().isEmpty()) return -1;
+            double d = Double.parseDouble(s.trim());
+            return (d == Math.floor(d)) ? (int) d : -1;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    // 核心修復：嚴謹處理缺漏欄位，不再產生 352()/ 這種破圖格式
+    private String formatHistory(String totalStr, String classStr, String avgStr) {
+        totalStr = totalStr == null ? "" : totalStr.trim();
+        classStr = classStr == null ? "" : classStr.trim();
+        avgStr = avgStr == null ? "" : avgStr.trim();
 
         if (totalStr.isEmpty() || totalStr.equals("0")) return "";
 

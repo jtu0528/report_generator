@@ -123,6 +123,13 @@
     <h2>校務部工作月報生成系統</h2>
 
     <form id="reportForm">
+        <!-- 報告年度（民國年） -->
+        <div class="form-group">
+            <label class="main-label">報告年度：</label>
+            <input type="text" id="targetYear" inputmode="numeric" placeholder="民國年，例如 115" required>
+            <div class="desc">需與上傳的「學生人數統計明細」年度相同；歷年統計會顯示此年度往前共 5 年</div>
+        </div>
+
         <!-- 目標月份 -->
         <div class="form-group">
             <label class="main-label">目標月份：</label>
@@ -134,7 +141,7 @@
                 <option value="5月">5月</option>
                 <option value="6月">6月</option>
                 <option value="7月">7月</option>
-                <option value="8月" selected>8月</option>
+                <option value="8月">8月</option>
                 <option value="9月">9月</option>
                 <option value="10月">10月</option>
                 <option value="11月">11月</option>
@@ -180,6 +187,16 @@
 </div>
 
 <script>
+    // 預設帶入「上個月」的年月（例如 115 年 12 月開啟 → 115 年 11 月；1 月開啟 → 去年 12 月）
+    (function initYearMonth() {
+        const now = new Date();
+        let year = now.getFullYear() - 1911;
+        let month = now.getMonth();   // 0~11，剛好等於上個月的月份數字
+        if (month === 0) { month = 12; year -= 1; }
+        document.getElementById('targetYear').value = year;
+        document.getElementById('targetMonth').value = month + '月';
+    })();
+
     // 動態新增報告人卡片
     function addProjectCard(defaultName = '', defaultItems = '') {
         const container = document.getElementById('projectContainer');
@@ -203,8 +220,17 @@
         submitBtn.disabled = true;
         loading.style.display = 'block';
 
+        const targetYear = document.getElementById('targetYear').value.trim();
+        if (!/^\d{3}$/.test(targetYear)) {
+            alert('請輸入民國年度（3 位數字），例如 115');
+            submitBtn.disabled = false;
+            loading.style.display = 'none';
+            return;
+        }
+
         const formData = new FormData();
         const targetMonth = document.getElementById('targetMonth').value;
+        formData.append('targetYear', targetYear);
         formData.append('targetMonth', targetMonth);
         formData.append('excelMain', document.getElementById('excelMain').files[0]);
         formData.append('excelEnrollment', document.getElementById('excelEnrollment').files[0]);
@@ -246,7 +272,7 @@
             const downloadUrl = window.URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = downloadUrl;
-            a.download = `校務部工作月報告_${targetMonth}.pdf`;
+            a.download = `校務部工作月報告_${targetYear}年${targetMonth}.pdf`;
             document.body.appendChild(a);
             a.click();
             a.remove();

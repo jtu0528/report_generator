@@ -188,40 +188,26 @@
         </tbody>
     </table>
 
-    <!-- 區塊 3：歷年月底人數統計報告 (110~115 年完整 6 年) -->
+    <!-- 區塊 3：歷年月底人數統計報告 (年份由程式自動決定，取有資料的最近 5 年) -->
     <div class="section-title">歷年月底人數統計報告</div>
     <table>
         <tr>
-            <th colspan="7" style="background-color: #d9d9d9; font-size: 11.5px; padding: 4px;">
+            <th th:attr="colspan=${#lists.size(historyYears) + 1}" style="background-color: #d9d9d9; font-size: 11.5px; padding: 4px;">
                 歷年月底人數統計 總人數(班級數)/班平均
             </th>
         </tr>
         <tr>
             <th style="width: 10%;">月份</th>
-            <th style="width: 15%;">110 年</th>
-            <th style="width: 15%;">111 年</th>
-            <th style="width: 15%;">★112 年</th>
-            <th style="width: 15%;">113 年</th>
-            <th style="width: 15%;">114 年</th>
-            <th style="width: 15%;">115 年</th>
+            <!-- 112 年保留原本的 ★ 標記 -->
+            <th th:each="y : ${historyYears}" th:text="${(y == '112' ? '★' : '') + y + ' 年'}"></th>
         </tr>
         <tr th:each="row : ${historicalStats}">
             <td th:text="${row['month']}"></td>
-            <td th:text="${row['y110']}"></td>
-            <td th:text="${row['y111']}"></td>
-            <td th:text="${row['y112']}"></td>
-            <td th:text="${row['y113']}"></td>
-            <td th:text="${row['y114']}"></td>
-            <td th:text="${row['y115']}"></td>
+            <td th:each="c : ${row['cells']}" th:text="${c}"></td>
         </tr>
-        <tr class="total-row" th:if="${historicalAvg != null}">
+        <tr class="total-row" th:if="${historicalAvg != null and historicalAvg['cells'] != null}">
             <td th:text="${historicalAvg['month']}">平均</td>
-            <td th:text="${historicalAvg['y110']}"></td>
-            <td th:text="${historicalAvg['y111']}"></td>
-            <td th:text="${historicalAvg['y112']}"></td>
-            <td th:text="${historicalAvg['y113']}"></td>
-            <td th:text="${historicalAvg['y114']}"></td>
-            <td th:text="${historicalAvg['y115']}"></td>
+            <td th:each="c : ${historicalAvg['cells']}" th:text="${c}"></td>
         </tr>
     </table>
 

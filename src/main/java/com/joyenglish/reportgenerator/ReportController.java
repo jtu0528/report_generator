@@ -22,6 +22,7 @@ public class ReportController {
 
     @PostMapping(value = "/generate", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public ResponseEntity<?> generate(
+            @RequestParam(value = "targetYear", required = false) String targetYear,   // 民國年，例如 115；沒傳則由統計明細檔判斷
             @RequestParam("targetMonth") String targetMonth,
             @RequestParam(value = "projectsJson", required = false) String projectsJson,
             @RequestParam("excelMain") MultipartFile excelMain,
@@ -39,12 +40,12 @@ public class ReportController {
             }
 
             byte[] pdfBytes = reportService.generateReportPdf(
-                targetMonth, projects, excelMain, excelEnrollment, excelHistory
+                targetYear, targetMonth, projects, excelMain, excelEnrollment, excelHistory
             );
 
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_PDF);
-            headers.setContentDispositionFormData("filename", "MonthlyReport_" + targetMonth + ".pdf");
+            headers.setContentDispositionFormData("filename", "MonthlyReport_" + (targetYear == null ? "" : targetYear.trim()) + targetMonth + ".pdf");
 
             return ResponseEntity.ok().headers(headers).body(pdfBytes);
 
